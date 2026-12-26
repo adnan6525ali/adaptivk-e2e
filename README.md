@@ -1,8 +1,11 @@
 # AdaptiveK-RAG — End-to-End Adaptive Retrieval RAG
 
+
 ## Live Demo
 - **Frontend (Streamlit):** https://adaptivk-frontend.onrender.com
 - **Backend API (FastAPI Docs):** https://adaptivk-e2e.onrender.com/docs
+
+![AdaptiveK-RAG Live Demo](results/figures/live_demo.png)
 
 ## Overview
 AdaptiveK-RAG is a complete Retrieval-Augmented Generation (RAG) system that uses Reinforcement Learning (LinUCB contextual bandit) and LangGraph to dynamically choose the number of retrieved passages (`k ∈ {0, 1, 3, 5, 10}`) for each query.
