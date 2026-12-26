@@ -6,7 +6,7 @@ import faiss
 from fastapi import FastAPI
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from huggingface_hub import InferenceClient
+from fastembed import TextEmbedding
 from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, END
 from typing import TypedDict, List, Literal
@@ -59,7 +59,6 @@ with open(os.path.join(BASE_DIR, "models/scaler_params.pkl"), "rb") as f:
     scaler = pickle.load(f)
 mu, sd = scaler["mu"], scaler["sd"]
 
-# Load training BM25 scores for correct scaling
 bm25_all = np.load(os.path.join(BASE_DIR, "results/bm25_top1.npy"))
 p95 = np.percentile(bm25_all[:2000], 95)
 
@@ -73,27 +72,16 @@ if np.any(signal_sd == 0):
     raise ValueError("Scaler has a zero standard deviation for a query signal")
 
 # ==========================================
-# Embedding Setup (API on Render, Local optional)
+# Free Local Embeddings with fastembed (ONNX)
 # ==========================================
-EMBED_MODE = os.getenv("EMBED_MODE", "api").lower()
-HF_TOKEN = os.getenv("HF_TOKEN")
-
-if EMBED_MODE == "local":
-    from sentence_transformers import SentenceTransformer
-    embedder = SentenceTransformer("BAAI/bge-base-en-v1.5")
-    hf_client = None
-else:
-    if not HF_TOKEN:
-        raise ValueError("HF_TOKEN is required when EMBED_MODE=api")
-    embedder = None
-    hf_client = InferenceClient(provider="hf-inference", api_key=HF_TOKEN)
+print("Loading fastembed model...")
+embedder = TextEmbedding(model_name="BAAI/bge-base-en-v1.5")
 
 def get_query_embedding(text: str) -> np.ndarray:
-    if EMBED_MODE == "local":
-        vec = embedder.encode([text], normalize_embeddings=True)[0].astype(np.float32)
-    else:
-        emb = hf_client.feature_extraction(text, model="BAAI/bge-base-en-v1.5")
-        vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+    vec = next(embedder.embed([text]))
+    vec = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if vec.shape[0] != faiss_index.d:
+        raise ValueError(f"Embedding dim {vec.shape[0]} != FAISS dim {faiss_index.d}")
     norm = np.linalg.norm(vec)
     if norm > 0:
         vec = vec / norm
@@ -115,8 +103,7 @@ class RAGState(TypedDict):
 
 def extract_features_node(state: RAGState):
     query = state["query"]
-    prefix = "Represent this sentence for searching relevant passages: "
-    q_emb = get_query_embedding(prefix + query)
+    q_emb = get_query_embedding(query)
 
     D, I = faiss_index.search(np.array([q_emb], dtype=np.float32), 10)
     dense_scores = D[0]

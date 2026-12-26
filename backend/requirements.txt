@@ -3,7 +3,7 @@ uvicorn
 langgraph
 langchain
 langchain-groq
-huggingface_hub
+fastembed
 faiss-cpu
 rank_bm25
 scikit-learn
