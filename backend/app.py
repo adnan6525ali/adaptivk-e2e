@@ -75,40 +75,31 @@ if np.any(signal_sd == 0):
     raise ValueError("Scaler has a zero standard deviation for a query signal")
 
 # ==========================================
-# Free Gemini Embedding API (768-d, matches FAISS)
+# Free Cloudflare Workers AI BGE-base-en-v1.5
 # ==========================================
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is required")
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
+CF_API_TOKEN = os.getenv("CF_API_TOKEN")
+if not CF_ACCOUNT_ID or not CF_API_TOKEN:
+    raise ValueError("CF_ACCOUNT_ID and CF_API_TOKEN are required")
 
 def get_query_embedding(text: str) -> np.ndarray:
-    # Try stable text-embedding-004 first; fallback to gemini-embedding-001 with 768 dims
+    prefix = "Represent this sentence for searching relevant passages: "
+    payload_text = prefix + text
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"text-embedding-004:embedContent?key={GEMINI_API_KEY}"
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/"
+        "@cf/baai/bge-base-en-v1.5"
     )
-    payload = {
-        "model": "models/text-embedding-004",
-        "content": {"parts": [{"text": text}]},
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json",
     }
-    r = requests.post(url, json=payload, timeout=30)
-
-    if r.status_code != 200:
-        url2 = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-embedding-001:embedContent?key={GEMINI_API_KEY}"
-        )
-        payload2 = {
-            "model": "models/gemini-embedding-001",
-            "content": {"parts": [{"text": text}]},
-            "outputDimensionality": 768,
-        }
-        r = requests.post(url2, json=payload2, timeout=30)
-        r.raise_for_status()
-
+    r = requests.post(url, headers=headers, json={"text": [payload_text]}, timeout=30)
+    r.raise_for_status()
     data = r.json()
-    vec = np.asarray(data["embedding"]["values"], dtype=np.float32).reshape(-1)
+    if not data.get("success", False):
+        raise RuntimeError(f"Cloudflare AI error: {data}")
 
+    vec = np.asarray(data["result"]["data"][0], dtype=np.float32).reshape(-1)
     if vec.shape[0] != faiss_index.d:
         raise ValueError(f"Embedding dim {vec.shape[0]} != FAISS dim {faiss_index.d}")
 
