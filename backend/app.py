@@ -1,19 +1,12 @@
 import os
-
-# Limit CPU threads to stay within Render's 512MB free RAM limit
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
 import json
 import pickle
 import numpy as np
+import requests
 import faiss
 from fastapi import FastAPI
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from fastembed import TextEmbedding
 from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, END
 from typing import TypedDict, List, Literal
@@ -48,6 +41,7 @@ app = FastAPI(title="Adaptive RAG API")
 print("Loading models and indexes...")
 
 faiss_index = faiss.read_index(os.path.join(BASE_DIR, "data/faiss_index.bin"))
+
 with open(os.path.join(BASE_DIR, "data/bm25_index.pkl"), "rb") as f:
     bm = pickle.load(f)
 bm25 = bm["bm25"] if isinstance(bm, dict) else bm
@@ -81,19 +75,43 @@ if np.any(signal_sd == 0):
     raise ValueError("Scaler has a zero standard deviation for a query signal")
 
 # ==========================================
-# Free Local Embeddings with fastembed (ONNX)
+# Free Gemini Embedding API (768-d, matches FAISS)
 # ==========================================
-print("Loading fastembed model...")
-embedder = TextEmbedding(
-    model_name="BAAI/bge-base-en-v1.5",
-    threads=1,
-)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY is required")
 
 def get_query_embedding(text: str) -> np.ndarray:
-    vec = next(embedder.embed([text], batch_size=1))
-    vec = np.asarray(vec, dtype=np.float32).reshape(-1)
+    # Try stable text-embedding-004 first; fallback to gemini-embedding-001 with 768 dims
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"text-embedding-004:embedContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "model": "models/text-embedding-004",
+        "content": {"parts": [{"text": text}]},
+    }
+    r = requests.post(url, json=payload, timeout=30)
+
+    if r.status_code != 200:
+        url2 = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-embedding-001:embedContent?key={GEMINI_API_KEY}"
+        )
+        payload2 = {
+            "model": "models/gemini-embedding-001",
+            "content": {"parts": [{"text": text}]},
+            "outputDimensionality": 768,
+        }
+        r = requests.post(url2, json=payload2, timeout=30)
+        r.raise_for_status()
+
+    data = r.json()
+    vec = np.asarray(data["embedding"]["values"], dtype=np.float32).reshape(-1)
+
     if vec.shape[0] != faiss_index.d:
         raise ValueError(f"Embedding dim {vec.shape[0]} != FAISS dim {faiss_index.d}")
+
     norm = np.linalg.norm(vec)
     if norm > 0:
         vec = vec / norm
@@ -126,7 +144,10 @@ def extract_features_node(state: RAGState):
     p = np.exp((dense_scores - dense_scores.max()) / 0.05)
     p /= p.sum()
     words = query.split()
-    CUES = {"and", "both", "than", "same", "older", "younger", "compare", "which", "either", "first", "earlier", "later"}
+    CUES = {
+        "and", "both", "than", "same", "older", "younger",
+        "compare", "which", "either", "first", "earlier", "later"
+    }
 
     signals = [
         min(len(words) / 50.0, 1.0),
@@ -169,10 +190,15 @@ def generator_node(state: RAGState):
     docs = state["documents"]
 
     if not docs:
-        return {"answer": "I don't know. (RL Agent chose k=0, no documents retrieved)."}
+        return {
+            "answer": "I don't know. (RL Agent chose k=0, no documents retrieved)."
+        }
 
     context = "\n\n".join(docs)
-    prompt = f"Answer the question based ONLY on the following context:\n\n{context}\n\nQuestion: {query}\nAnswer:"
+    prompt = (
+        f"Answer the question based ONLY on the following context:\n\n"
+        f"{context}\n\nQuestion: {query}\nAnswer:"
+    )
 
     llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
     response = llm.invoke(prompt)
@@ -209,7 +235,7 @@ async def ask_question(request: QueryRequest):
     return {
         "answer": result["answer"],
         "chosen_k": result["chosen_k"],
-        "retrieved_docs": len(result["documents"])
+        "retrieved_docs": len(result["documents"]),
     }
 
 if __name__ == "__main__":
