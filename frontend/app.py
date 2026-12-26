@@ -86,7 +86,7 @@ if prompt := st.chat_input("Ask a question (e.g., 'Compare Milton Friedman and R
                     payload["retrieval_k"] = forced_k
                 
                 # Send request to backend
-                response = requests.post("http://127.0.0.1:8000/ask", json=payload)
+                response = requests.post("https://adaptivk-e2e.onrender.com/ask", json=payload)
                 response.raise_for_status()
                 data = response.json()
                 
