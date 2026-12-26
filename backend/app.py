@@ -6,13 +6,13 @@ import faiss
 from fastapi import FastAPI
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
+from huggingface_hub import InferenceClient
 from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, END
 from typing import TypedDict, List, Literal
 
 # ==========================================
-# THE FIX: Define LinUCB so pickle can read the model
+# Define LinUCB so pickle can read the model
 # ==========================================
 class LinUCB:
     def __init__(self, d, n_arms, alpha, reg=1.0):
@@ -47,7 +47,6 @@ with open(os.path.join(BASE_DIR, "data/corpus.json"), "r") as f:
     corpus = json.load(f)
 
 class LinUCBUnpickler(pickle.Unpickler):
-    """Load LinUCB artifacts whether they were saved from a script or module."""
     def find_class(self, module, name):
         if name == "LinUCB" and module in {"__main__", "backend.app"}:
             return LinUCB
@@ -60,25 +59,46 @@ with open(os.path.join(BASE_DIR, "models/scaler_params.pkl"), "rb") as f:
     scaler = pickle.load(f)
 mu, sd = scaler["mu"], scaler["sd"]
 
-# THE FIX: Load the training BM25 scores to get the correct 95th percentile
+# Load training BM25 scores for correct scaling
 bm25_all = np.load(os.path.join(BASE_DIR, "results/bm25_top1.npy"))
-p95 = np.percentile(bm25_all[:2000], 95)  # First 2000 are train set
+p95 = np.percentile(bm25_all[:2000], 95)
 
 SIGNAL_COUNT = 7
 if linucb_model.Ainv.ndim != 3 or linucb_model.Ainv.shape[1] != SIGNAL_COUNT + 1:
-    raise ValueError(
-        "LinUCB model context dimension must be 8 (7 signals + bias); "
-        f"found {linucb_model.Ainv.shape}"
-    )
-if len(mu) < SIGNAL_COUNT or len(sd) < SIGNAL_COUNT:
-    raise ValueError("Scaler artifact does not contain statistics for seven signals")
+    raise ValueError(f"LinUCB context dim must be 8, found {linucb_model.Ainv.shape}")
 
 signal_mu = np.asarray(mu[-SIGNAL_COUNT:], dtype=np.float64)
 signal_sd = np.asarray(sd[-SIGNAL_COUNT:], dtype=np.float64)
 if np.any(signal_sd == 0):
     raise ValueError("Scaler has a zero standard deviation for a query signal")
 
-embedder = SentenceTransformer("BAAI/bge-base-en-v1.5")
+# ==========================================
+# Embedding Setup (API on Render, Local optional)
+# ==========================================
+EMBED_MODE = os.getenv("EMBED_MODE", "api").lower()
+HF_TOKEN = os.getenv("HF_TOKEN")
+
+if EMBED_MODE == "local":
+    from sentence_transformers import SentenceTransformer
+    embedder = SentenceTransformer("BAAI/bge-base-en-v1.5")
+    hf_client = None
+else:
+    if not HF_TOKEN:
+        raise ValueError("HF_TOKEN is required when EMBED_MODE=api")
+    embedder = None
+    hf_client = InferenceClient(provider="hf-inference", api_key=HF_TOKEN)
+
+def get_query_embedding(text: str) -> np.ndarray:
+    if EMBED_MODE == "local":
+        vec = embedder.encode([text], normalize_embeddings=True)[0].astype(np.float32)
+    else:
+        emb = hf_client.feature_extraction(text, model="BAAI/bge-base-en-v1.5")
+        vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+    norm = np.linalg.norm(vec)
+    if norm > 0:
+        vec = vec / norm
+    return vec
+
 K_VALUES = [0, 1, 3, 5, 10]
 
 # ==========================================
@@ -96,32 +116,32 @@ class RAGState(TypedDict):
 def extract_features_node(state: RAGState):
     query = state["query"]
     prefix = "Represent this sentence for searching relevant passages: "
-    q_emb = embedder.encode([prefix + query], normalize_embeddings=True)[0]
-    
+    q_emb = get_query_embedding(prefix + query)
+
     D, I = faiss_index.search(np.array([q_emb], dtype=np.float32), 10)
     dense_scores = D[0]
-    
+
     bm25_scores = bm25.get_scores(query.lower().split())
     bm25_top1 = bm25_scores.max() if len(bm25_scores) > 0 else 0.0
-    
+
     p = np.exp((dense_scores - dense_scores.max()) / 0.05)
     p /= p.sum()
     words = query.split()
     CUES = {"and", "both", "than", "same", "older", "younger", "compare", "which", "either", "first", "earlier", "later"}
-    
+
     signals = [
         min(len(words) / 50.0, 1.0),
         float(dense_scores[0]),
         float(dense_scores[0] - dense_scores[4]),
         float(-(p * np.log(p + 1e-12)).sum() / np.log(10)),
-        float(bm25_top1 / p95),  # <--- THE FIX: Divide by p95, not 10
+        float(bm25_top1 / p95),
         float(any(w.lower().strip("?,.") in CUES for w in words)),
         min(sum(w[:1].isupper() for w in words[1:]) / 10.0, 1.0),
     ]
-    
+
     state_vector = (np.asarray(signals, dtype=np.float64) - signal_mu) / signal_sd
     state_vector = np.append(state_vector, 1.0)
-    
+
     return {"embedding": q_emb.tolist(), "state_vector": state_vector.tolist()}
 
 def rl_agent_node(state: RAGState):
@@ -132,30 +152,29 @@ def rl_agent_node(state: RAGState):
         chosen_k = K_VALUES[chosen_arm]
     else:
         chosen_k = retrieval_k
-    print(f"🤖 RL Agent selected k={chosen_k}")
+    print(f"RL Agent selected k={chosen_k}")
     return {"chosen_k": chosen_k}
 
 def retriever_node(state: RAGState):
     k = state["chosen_k"]
     if k == 0:
         return {"documents": []}
-    
+
     q_emb = np.array([state["embedding"]], dtype=np.float32)
     D, I = faiss_index.search(q_emb, k)
-    
     docs = [corpus[idx]["text"] for idx in I[0]]
     return {"documents": docs}
 
 def generator_node(state: RAGState):
     query = state["query"]
     docs = state["documents"]
-    
+
     if not docs:
         return {"answer": "I don't know. (RL Agent chose k=0, no documents retrieved)."}
-        
+
     context = "\n\n".join(docs)
     prompt = f"Answer the question based ONLY on the following context:\n\n{context}\n\nQuestion: {query}\nAnswer:"
-    
+
     llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
     response = llm.invoke(prompt)
     return {"answer": response.content}
@@ -193,7 +212,6 @@ async def ask_question(request: QueryRequest):
         "chosen_k": result["chosen_k"],
         "retrieved_docs": len(result["documents"])
     }
-
 
 if __name__ == "__main__":
     import uvicorn

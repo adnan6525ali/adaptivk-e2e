@@ -3,7 +3,7 @@ uvicorn
 langgraph
 langchain
 langchain-groq
-sentence-transformers
+huggingface_hub
 faiss-cpu
 rank_bm25
 scikit-learn
