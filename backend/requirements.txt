@@ -3,7 +3,7 @@ uvicorn
 langgraph
 langchain
 langchain-groq
-fastembed
+fastembed==0.9.1
 faiss-cpu
 rank_bm25
 scikit-learn

@@ -1,4 +1,11 @@
 import os
+
+# Limit CPU threads to stay within Render's 512MB free RAM limit
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import json
 import pickle
 import numpy as np
@@ -19,8 +26,10 @@ class LinUCB:
         self.alpha = alpha
         self.Ainv = np.stack([np.eye(d) / reg for _ in range(n_arms)])
         self.b = np.zeros((n_arms, d))
+
     def theta(self):
         return np.einsum("aij,aj->ai", self.Ainv, self.b)
+
     def select(self, x, explore=True):
         th = self.theta()
         mean = th @ x
@@ -75,10 +84,13 @@ if np.any(signal_sd == 0):
 # Free Local Embeddings with fastembed (ONNX)
 # ==========================================
 print("Loading fastembed model...")
-embedder = TextEmbedding(model_name="BAAI/bge-base-en-v1.5")
+embedder = TextEmbedding(
+    model_name="BAAI/bge-base-en-v1.5",
+    threads=1,
+)
 
 def get_query_embedding(text: str) -> np.ndarray:
-    vec = next(embedder.embed([text]))
+    vec = next(embedder.embed([text], batch_size=1))
     vec = np.asarray(vec, dtype=np.float32).reshape(-1)
     if vec.shape[0] != faiss_index.d:
         raise ValueError(f"Embedding dim {vec.shape[0]} != FAISS dim {faiss_index.d}")
